@@ -99,25 +99,27 @@ After a model error, automatic retries within 60 seconds keep pushing to the ori
 
 Run these in the pi terminal:
 
-| Command      | Description                                                     |
-| ------------ | --------------------------------------------------------------- |
-| `/qq-login`  | Log in with a QR code and bind the scanning QQ user             |
-| `/qq-status` | Show login, connection, model, context, battery, and bound user |
-| `/qq-logout` | Stop, clear credentials in memory, and delete saved credentials |
-| `/qq-mode [1\|2\|3]` | Show or set the reply mode (match input / text only / voice only) |
-| `/qq-new`    | Reset the current session (used by QQ `/new`)                   |
+| Command                                         | Description                                                                  |
+| ----------------------------------------------- | ---------------------------------------------------------------------------- |
+| `/qq-login`                                     | Log in with a QR code and bind the scanning QQ user                          |
+| `/qq-status`                                    | Show login, connection, model, context, battery, and bound user              |
+| `/qq-logout`                                    | Stop, clear credentials in memory, and delete saved credentials              |
+| `/qq-mode [1\|2\|3]`                            | Show or set the reply mode (match input / text only / voice only)            |
+| `/qq-tts [edge\|neutts\|speaker\|speed\|setup]` | Show or configure TTS engine, speaker, speed, or install local NeuTTS Mini 1 |
+| `/qq-new`                                       | Reset the current session (used by QQ `/new`)                                |
 
 QQ-side commands:
 
-| Command    | Description                                                                |
-| ---------- | -------------------------------------------------------------------------- |
-| `/new`     | Start a new pi session                                                     |
-| `/stop`    | Abort the current run                                                      |
-| `/compact` | Compact the current context                                                |
-| `/status`  | Show session and context status                                            |
-| `/last`    | Repush current output while running, or the last completed reply when idle |
-| `/mode [1\|2\|3]` | Show or set the reply mode: `1` match input, `2` text only, `3` voice only |
-| `/help`    | Show command help                                                          |
+| Command                               | Description                                                                    |
+| ------------------------------------- | ------------------------------------------------------------------------------ |
+| `/new`                                | Start a new pi session                                                         |
+| `/stop`                               | Abort the current run                                                          |
+| `/compact`                            | Compact the current context                                                    |
+| `/status`                             | Show session and context status                                                |
+| `/last`                               | Repush current output while running, or the last completed reply when idle     |
+| `/mode [1\|2\|3]`                     | Show or set the reply mode: `1` match input, `2` text only, `3` voice only     |
+| `/tts [edge\|neutts\|speaker\|speed]` | Show or switch TTS engine, speaker (`lin`/`wei`/`jun`), or speed (`0.5`–`3.0`) |
+| `/help`                               | Show command help                                                              |
 
 ### Diagnostics
 
@@ -137,6 +139,11 @@ Create `~/.pi/agent/pi-qq.json` to override defaults. It stores settings only; c
 {
   "replyType": "full",
   "replyMode": "auto",
+  "ttsEngine": "neutts",
+  "neutts": {
+    "speaker": "lin",
+    "speed": 1.5
+  },
   "deliverAs": "steer",
   "fileMaxSize": 52428800,
   "language": "zh-cn",
@@ -144,14 +151,16 @@ Create `~/.pi/agent/pi-qq.json` to override defaults. It stores settings only; c
 }
 ```
 
-| Key           | Default    | Description                                                   |
-| ------------- | ---------- | ------------------------------------------------------------- |
-| `replyType`   | `"full"`   | How much of a run is pushed to QQ: `full` or `simple`         |
-| `replyMode`   | `"text"`   | Reply style: `auto` (match input), `text` (text only), `voice` (voice only) |
-| `deliverAs`   | `"steer"`  | Queue new messages while busy: `steer` or `followUp`          |
-| `fileMaxSize` | `52428800` | QQ attachment download limit in bytes (50MB)                  |
-| `language`    | `"zh-cn"`  | UI language: `zh-cn` or `en-us`; log files are always English |
-| `logLevel`    | `"silent"` | Log threshold: `silent`, `error`, `warn`, `info`, or `debug`  |
+| Key           | Default                         | Description                                                                                                                     |
+| ------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `replyType`   | `"full"`                        | How much of a run is pushed to QQ: `full` or `simple`                                                                           |
+| `replyMode`   | `"text"`                        | Reply style: `auto` (match input), `text` (text only), `voice` (voice only)                                                     |
+| `ttsEngine`   | `"edge"`                        | TTS engine: `edge` (online Edge TTS) or `neutts` (local NeuTTS Mini 1)                                                          |
+| `neutts`      | `{"speaker":"lin","speed":1.5}` | Local NeuTTS options: `speaker` (`lin`/`wei`/`jun`), `speed` (`0.5`–`3.0`), plus optional `pythonPath`, `modelDir`, `modelRepo` |
+| `deliverAs`   | `"steer"`                       | Queue new messages while busy: `steer` or `followUp`                                                                            |
+| `fileMaxSize` | `52428800`                      | QQ attachment download limit in bytes (50MB)                                                                                    |
+| `language`    | `"zh-cn"`                       | UI language: `zh-cn` or `en-us`; log files are always English                                                                   |
+| `logLevel`    | `"silent"`                      | Log threshold: `silent`, `error`, `warn`, `info`, or `debug`                                                                    |
 
 Settings are loaded when the extension starts and re-read on every inbound QQ message from the bound user, so edits take effect on the next message without restarting pi or logging in again. Unknown keys are ignored, and invalid values fall back to defaults with a warning.
 
@@ -159,14 +168,15 @@ Settings are loaded when the extension starts and re-read on every inbound QQ me
 
 How the final reply is delivered. Independent of `replyType` (which controls progress detail).
 
-| Value    | Behaviour                                                                    |
-| -------- | ---------------------------------------------------------------------------- |
-| `auto`   | Voice messages get a voice reply, text messages get a text reply             |
-| `text`   | Always reply with text                                                       |
-| `voice`  | Always reply with a native QQ voice bubble                                   |
+| Value   | Behaviour                                                        |
+| ------- | ---------------------------------------------------------------- |
+| `auto`  | Voice messages get a voice reply, text messages get a text reply |
+| `text`  | Always reply with text                                           |
+| `voice` | Always reply with a native QQ voice bubble                       |
 
 - Switch with QQ `/mode 1|2|3` (or terminal `/qq-mode`); the choice is saved to `pi-qq.json` and applies from the next message.
-- `voice` synthesises the spoken part with Edge TTS (Microsoft online service, `zh-CN-XiaoxiaoNeural`, 1.5x rate). The model is instructed to keep speech text free of code, paths, URLs and secrets; anything matching those patterns falls back to the text reply.
+- Voice synthesis supports `edge` (default, online Edge TTS `zh-CN-XiaoxiaoNeural`, 1.5x) and `neutts` (local offline NeuTTS Mini 1, default speaker `lin`, default speed `1.5`, configurable `0.5`–`3.0`).
+- On a new machine, run `/qq-tts setup` in the pi terminal to install `neutts` via `uv` and download/verify the ~75 MB model files into `~/.cache/pi-qq/neutts/`, then run `/qq-tts neutts` or `/tts neutts`. Existing local environments can be pointed to via `neutts.pythonPath` and `neutts.modelDir`.
 - If synthesis or upload fails, or the reply is cancelled, a plain text fallback is sent instead.
 - In `voice` mode the written version of the last reply stays available via `/last`.
 

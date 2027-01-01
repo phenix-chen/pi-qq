@@ -17,6 +17,7 @@ export interface InboundCommandDeps {
   ctx: InboundContext;
   getStatusLines: () => string[] | Promise<string[]>;
   replyModeCommand: (args: string) => string;
+  ttsCommand?: (args: string) => string;
   getLastMessage?: () => string | undefined;
   onStop?: () => void;
   waitForEnd?: () => Promise<void>;
@@ -47,6 +48,7 @@ export async function handleInboundCommand(
           t("commands.help.compact"),
           t("commands.help.status"),
           t("commands.help.mode"),
+          t("commands.help.tts"),
           t("commands.help.last"),
           t("commands.help.new"),
           t("commands.help.help"),
@@ -91,6 +93,10 @@ export async function handleInboundCommand(
     case "/mode":
     case "/qq-mode":
       await reply(deps.replyModeCommand(text.slice(cmd.length).trim()));
+      break;
+    case "/tts":
+    case "/qq-tts":
+      await reply(deps.ttsCommand ? deps.ttsCommand(text.slice(cmd.length).trim()) : t("commands.unknown", { cmd }));
       break;
     case "/status":
       await reply((await deps.getStatusLines()).join("\n"));

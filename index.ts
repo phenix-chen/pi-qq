@@ -1,8 +1,18 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { join } from "node:path";
 import { monitorEventLoopDelay, performance } from "node:perf_hooks";
-import { getSettings, readConfig, REPLY_MODES, saveReplyMode, type Credentials, type ResolvedSettings } from "./src/infra/settings";
+import {
+  getSettings,
+  readConfig,
+  REPLY_MODES,
+  saveReplyMode,
+  saveTtsSettings,
+  type Credentials,
+  type ResolvedSettings,
+} from "./src/infra/settings";
 import { deleteStoredLogin, loadStoredLogin, saveStoredLogin } from "./src/infra/credentials-store";
+import { setupNeuTTS } from "./src/qq/neutts";
+import { handleTtsCommand } from "./src/qq/tts-command";
 import { replyGuidance, sendVoiceReply, splitReply } from "./src/qq/voice-reply";
 import { startBot, type BotState, type RunningBot } from "./src/qq/qq-bot";
 import { runQrLogin, type QrLoginResult } from "./src/qq/qr-login";
@@ -165,6 +175,15 @@ export default function (pi: ExtensionAPI) {
     }
   };
 
+  const ttsCommand = (args: string): string =>
+    handleTtsCommand(args, {
+      getSettings: () => applyConfig(sessionCtx).settings,
+      saveSettings: saveTtsSettings,
+      reloadSettings: () => {
+        applyConfig(sessionCtx);
+      },
+    });
+
   mediaTool = registerMediaTool(pi, {
     getBot: () => running?.bot,
     getLogin: () => getLoginState(),
@@ -197,6 +216,7 @@ export default function (pi: ExtensionAPI) {
         : undefined,
       power: await getPowerStatus(),
       replyMode: activeSettings.replyMode,
+      tts: { ttsEngine: activeSettings.ttsEngine, neutts: activeSettings.neutts },
       replyType: activeSettings.replyType,
     });
   };
@@ -244,6 +264,7 @@ export default function (pi: ExtensionAPI) {
         reloadSettings: () => applyConfig(ctx, { dedupeError: true }),
         getDeliverAs,
         replyModeCommand,
+        ttsCommand,
         getReplyMode: () => activeSettings.replyMode,
         getFileMaxSize: () => activeSettings.fileMaxSize,
         getStatusLines,
@@ -306,8 +327,13 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("message_start", async ({ message }) => {
     if (message.role !== "user" || !running) return;
-    const prompt = typeof message.content === "string" ? message.content :
-      message.content.filter((part) => part.type === "text").map((part) => part.text).join("\n");
+    const prompt =
+      typeof message.content === "string"
+        ? message.content
+        : message.content
+            .filter((part) => part.type === "text")
+            .map((part) => part.text)
+            .join("\n");
     await runFeedback.onUserMessage(prompt);
   });
 
@@ -315,7 +341,7 @@ export default function (pi: ExtensionAPI) {
     if (!runFeedback.isQQRunActive()) return;
     const question = messages.findLast((message) => message.role === "user");
     if (!question) return;
-    const note = replyGuidance(!!runFeedback.voiceTarget) + "\n";
+    const note = replyGuidance(!!runFeedback.voiceTarget, activeSettings.ttsEngine) + "\n";
     if (typeof question.content === "string") question.content = note + question.content;
     else question.content.unshift({ type: "text", text: note });
     return { messages };
@@ -481,9 +507,15 @@ export default function (pi: ExtensionAPI) {
       speech = controller;
       try {
         await sendVoiceReply(reply, {
-          bot, target, budget, onWarn: onWarn(ctx),
+          bot,
+          target,
+          budget,
+          onWarn: onWarn(ctx),
+          tts: { engine: activeSettings.ttsEngine, neutts: activeSettings.neutts },
           signal: ctx.signal ? AbortSignal.any([ctx.signal, controller.signal]) : controller.signal,
-          isCurrent: () => running?.bot === bot && getAllowedOpenid() === target.openid &&
+          isCurrent: () =>
+            running?.bot === bot &&
+            getAllowedOpenid() === target.openid &&
             runFeedback.voiceTarget?.msgId === target.msgId,
         });
       } finally {
@@ -557,6 +589,24 @@ export default function (pi: ExtensionAPI) {
     description: t("commands.descQqMode"),
     handler: async (args, ctx) => {
       ctx.ui.notify(replyModeCommand(args), "info");
+    },
+  });
+
+  pi.registerCommand("qq-tts", {
+    description: t("commands.descQqTts"),
+    handler: async (args, ctx) => {
+      if (args.trim().toLowerCase() === "setup") {
+        const { settings } = applyConfig(ctx);
+        ctx.ui.notify(t("tts.setupStarting"), "info");
+        try {
+          const result = await setupNeuTTS(settings.neutts, (msg) => ctx.ui.notify(`pi-qq: ${msg}`, "info"));
+          ctx.ui.notify(t("tts.setupDone", { modelDir: result.modelDir }), "info");
+        } catch (err) {
+          ctx.ui.notify(t("tts.setupFailed", { message: (err as Error).message }), "error");
+        }
+        return;
+      }
+      ctx.ui.notify(ttsCommand(args), "info");
     },
   });
 
