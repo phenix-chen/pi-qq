@@ -24,10 +24,11 @@ export const MEDIA_TOOL_NAME = "qq_send_media";
 
 const IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"]);
 const VIDEO_EXTENSIONS = new Set([".mp4", ".mov", ".avi", ".mkv", ".webm", ".flv", ".wmv"]);
+const VOICE_EXTENSIONS = new Set([".mp3", ".wav", ".silk", ".slk", ".amr"]);
 
 export const mediaParams = Type.Object({
-  path: Type.String({ description: "Local image/video/file path, absolute or relative to cwd." }),
-  kind: Type.Optional(StringEnum(["auto", "image", "video", "file"] as const)),
+  path: Type.String({ description: "Local image/video/audio/file path, absolute or relative to cwd." }),
+  kind: Type.Optional(StringEnum(["auto", "image", "video", "voice", "file"] as const)),
   caption: Type.Optional(Type.String({ description: "Optional caption shown with the media." })),
   name: Type.Optional(Type.String({ description: "Display filename for kind=file." })),
 });
@@ -91,6 +92,7 @@ function mediaErrorMessage(err: unknown): Error {
 function mediaKindLabel(fileType: MediaFileType): string {
   if (fileType === MediaFileType.IMAGE) return t("mediaTool.kindImage");
   if (fileType === MediaFileType.VIDEO) return t("mediaTool.kindVideo");
+  if (fileType === MediaFileType.VOICE) return t("mediaTool.kindVoice");
   return t("mediaTool.kindFile");
 }
 
@@ -113,6 +115,12 @@ export function resolveMediaFileType(filePath: string, kind: MediaParams["kind"]
       throw new Error(t("mediaTool.unsupportedKind", { kind: "video", path: filePath }));
     }
     return MediaFileType.VIDEO;
+  }
+  if (kind === "voice") {
+    if (!VOICE_EXTENSIONS.has(extension)) {
+      throw new Error(t("mediaTool.unsupportedKind", { kind: "voice", path: filePath }));
+    }
+    return MediaFileType.VOICE;
   }
   if (kind === "file") return MediaFileType.FILE;
   if (IMAGE_EXTENSIONS.has(extension)) return MediaFileType.IMAGE;
@@ -172,12 +180,14 @@ function createTool(deps: MediaToolDeps): ToolDefinition<typeof mediaParams, Med
     name: MEDIA_TOOL_NAME,
     label: "Send to QQ",
     description:
-      "Send a local image, video, or file to the bound QQ private chat. " +
+      "Send a local image, video, voice message, or file to the bound QQ private chat. " +
+      "Use kind=voice for a native QQ voice bubble (MP3/WAV/SILK/SLK/AMR, max 20 MB); auto sends audio as a file. " +
       "Call only when the user explicitly asks to send media back to QQ. " +
       "If the request is ambiguous, ask the user before calling.",
-    promptSnippet: "Send a local image, video, or file back to the user's QQ chat",
+    promptSnippet: "Send a local image, video, voice message, or file back to the user's QQ chat",
     promptGuidelines: [
-      "Use qq_send_media only when the user explicitly asks to send an image, video, or file back to QQ.",
+      "Use qq_send_media only when the user explicitly asks to send an image, video, voice message, or file back to QQ.",
+      "For a requested QQ voice reply, use qq_send_media with kind=voice and a local audio file, not kind=file.",
       "Never call qq_send_media proactively after generating, editing, or reading a file; report the local path instead.",
       "If you are unsure whether the user wants the file sent to QQ, ask them first; do not call the tool.",
     ],
@@ -231,6 +241,10 @@ function createTool(deps: MediaToolDeps): ToolDefinition<typeof mediaParams, Med
         displayName: prepared.displayName,
       });
 
+      const cancelled = () =>
+        signal?.aborted || deps.getBot() !== bot || deps.getLogin()?.allowedOpenid !== login.allowedOpenid;
+      if (cancelled()) throw new Error(t("mediaTool.cancelled"));
+
       let upload: UploadMediaResponse;
       const uploadStartedAt = Date.now();
       try {
@@ -267,15 +281,17 @@ function createTool(deps: MediaToolDeps): ToolDefinition<typeof mediaParams, Med
         throw mapped;
       }
 
-      if (signal?.aborted) {
+      if (cancelled()) {
         log.debug("media", "media tool", { phase: "aborted", toolCallId, stage: "upload" });
         throw new Error(t("mediaTool.cancelled"));
       }
 
-      const reply = deps.budget.acquire();
+      const targetId = login.allowedOpenid;
+      const candidate = deps.budget.acquire();
+      // A new login must not reuse the previous user's reply anchor.
+      const reply = candidate.openid === targetId ? candidate : { mode: "proactive" as const, msgId: undefined };
       const snapshot = deps.budget.snapshot();
       const msgId = reply.mode === "passive" ? reply.msgId : undefined;
-      const targetId = reply.openid ?? login.allowedOpenid;
       const caption = params.caption?.slice(0, TEXT_CHUNK_LIMIT);
 
       log.debug("media", "media tool", {
@@ -354,7 +370,7 @@ function createTool(deps: MediaToolDeps): ToolDefinition<typeof mediaParams, Med
         });
         return buildResult(message.id, reply.mode, Date.now() - startedAt);
       } catch (err) {
-        if (!msgId) {
+        if (!msgId || cancelled()) {
           log.warn("media", "media tool", { phase: "call.error", toolCallId, stage: "send", err });
           throw mediaErrorMessage(err);
         }

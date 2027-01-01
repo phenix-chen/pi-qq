@@ -24,11 +24,11 @@ pi --extension /path/to/pi-qq
 
 ## Login
 
-1. Start pi.
+1. Start `pi --qq`. Plain `pi` skips QQ login and cannot log out the shared account.
 2. Run `/qq-login`.
 3. Scan the QR code with mobile QQ.
 
-Credentials are not written to `pi-qq.json`. Restarting pi requires scanning again. `/qq-logout` clears the credentials immediately.
+Credentials are not written to `pi-qq.json`. After a successful scan they are saved to `~/.pi/agent/pi-qq-credentials.json` (owner-only, `0600`), so restarting with `pi --qq` reconnects automatically without a new QR scan. `/qq-logout` stops the bot and deletes the saved credentials; the next start then requires scanning again.
 
 ## Usage
 
@@ -70,10 +70,17 @@ Ask pi explicitly, for example `send me the screenshot` or `把截图发给我`.
 
 - Images: `.jpg`, `.jpeg`, `.png`, `.gif`, `.webp`, `.bmp`; up to 30 MB.
 - Videos: `.mp4`, `.mov`, `.avi`, `.mkv`, `.webm`, `.flv`, `.wmv`; up to 100 MB.
-- Other files: up to 100 MB; audio is sent as a file.
+- Native QQ voice (local patch): explicitly request a voice reply. Use `qq_send_media` with `{"kind":"voice","path":"reply.mp3"}` for `.mp3`, `.wav`, `.silk`, `.slk` or `.amr` (up to 20 MB). The tool uploads the audio as-is, without synthesis or transcoding.
+- Other files: up to 100 MB. Audio still uses an ordinary attachment with `auto` or `file`.
 - Any readable regular file is allowed. Symlinks, directories, and devices are rejected.
 - Each media message consumes one passive reply; after the limit, pi-qq falls back to a proactive message.
 - The tool bubble is the same as any other tool: `## 📤 qq_send_media`.
+
+To test this local patch, run `/reload` in the Pi terminal, then request a voice reply in QQ. To generate a sample with Edge TTS (the text goes to Microsoft's online service):
+
+```bash
+uvx --from edge-tts edge-tts --voice zh-CN-XiaoxiaoNeural --rate=+50% --text '你好，这是语音测试。' --write-media reply.mp3
+```
 
 ### Reply format
 
@@ -96,7 +103,8 @@ Run these in the pi terminal:
 | ------------ | --------------------------------------------------------------- |
 | `/qq-login`  | Log in with a QR code and bind the scanning QQ user             |
 | `/qq-status` | Show login, connection, model, context, battery, and bound user |
-| `/qq-logout` | Log out and clear credentials                                   |
+| `/qq-logout` | Stop, clear credentials in memory, and delete saved credentials |
+| `/qq-mode [1\|2\|3]` | Show or set the reply mode (match input / text only / voice only) |
 | `/qq-new`    | Reset the current session (used by QQ `/new`)                   |
 
 QQ-side commands:
@@ -108,6 +116,7 @@ QQ-side commands:
 | `/compact` | Compact the current context                                                |
 | `/status`  | Show session and context status                                            |
 | `/last`    | Repush current output while running, or the last completed reply when idle |
+| `/mode [1\|2\|3]` | Show or set the reply mode: `1` match input, `2` text only, `3` voice only |
 | `/help`    | Show command help                                                          |
 
 ### Diagnostics
@@ -127,6 +136,7 @@ Create `~/.pi/agent/pi-qq.json` to override defaults. It stores settings only; c
 ```json
 {
   "replyType": "full",
+  "replyMode": "auto",
   "deliverAs": "steer",
   "fileMaxSize": 52428800,
   "language": "zh-cn",
@@ -137,12 +147,28 @@ Create `~/.pi/agent/pi-qq.json` to override defaults. It stores settings only; c
 | Key           | Default    | Description                                                   |
 | ------------- | ---------- | ------------------------------------------------------------- |
 | `replyType`   | `"full"`   | How much of a run is pushed to QQ: `full` or `simple`         |
+| `replyMode`   | `"text"`   | Reply style: `auto` (match input), `text` (text only), `voice` (voice only) |
 | `deliverAs`   | `"steer"`  | Queue new messages while busy: `steer` or `followUp`          |
 | `fileMaxSize` | `52428800` | QQ attachment download limit in bytes (50MB)                  |
 | `language`    | `"zh-cn"`  | UI language: `zh-cn` or `en-us`; log files are always English |
 | `logLevel`    | `"silent"` | Log threshold: `silent`, `error`, `warn`, `info`, or `debug`  |
 
 Settings are loaded when the extension starts and re-read on every inbound QQ message from the bound user, so edits take effect on the next message without restarting pi or logging in again. Unknown keys are ignored, and invalid values fall back to defaults with a warning.
+
+### `replyMode`
+
+How the final reply is delivered. Independent of `replyType` (which controls progress detail).
+
+| Value    | Behaviour                                                                    |
+| -------- | ---------------------------------------------------------------------------- |
+| `auto`   | Voice messages get a voice reply, text messages get a text reply             |
+| `text`   | Always reply with text                                                       |
+| `voice`  | Always reply with a native QQ voice bubble                                   |
+
+- Switch with QQ `/mode 1|2|3` (or terminal `/qq-mode`); the choice is saved to `pi-qq.json` and applies from the next message.
+- `voice` synthesises the spoken part with Edge TTS (Microsoft online service, `zh-CN-XiaoxiaoNeural`, 1.5x rate). The model is instructed to keep speech text free of code, paths, URLs and secrets; anything matching those patterns falls back to the text reply.
+- If synthesis or upload fails, or the reply is cancelled, a plain text fallback is sent instead.
+- In `voice` mode the written version of the last reply stays available via `/last`.
 
 ### `replyType`
 

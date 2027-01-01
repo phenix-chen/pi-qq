@@ -1,7 +1,9 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { join } from "node:path";
 import { monitorEventLoopDelay, performance } from "node:perf_hooks";
-import { getSettings, readConfig, type Credentials, type ResolvedSettings } from "./src/infra/settings";
+import { getSettings, readConfig, REPLY_MODES, saveReplyMode, type Credentials, type ResolvedSettings } from "./src/infra/settings";
+import { deleteStoredLogin, loadStoredLogin, saveStoredLogin } from "./src/infra/credentials-store";
+import { replyGuidance, sendVoiceReply, splitReply } from "./src/qq/voice-reply";
 import { startBot, type BotState, type RunningBot } from "./src/qq/qq-bot";
 import { runQrLogin, type QrLoginResult } from "./src/qq/qr-login";
 import { createInboundHandler } from "./src/qq/qq-message-handler";
@@ -104,6 +106,14 @@ function stopEventLoopMonitor(): void {
 }
 
 export default function (pi: ExtensionAPI) {
+  pi.registerFlag("qq", {
+    description: "Connect this Pi instance to QQ",
+    type: "boolean",
+    default: false,
+  });
+  const qqEnabled = () => pi.getFlag("qq") === true;
+  const disabledHint = "当前实例未启用 QQ，请用 pi --qq 启动。";
+
   setLogGate((scope) => {
     if (scope === "login") return true;
     if (!getLoginState()) return false;
@@ -136,6 +146,24 @@ export default function (pi: ExtensionAPI) {
   };
 
   let pendingConfigError = applyConfig().error;
+  let speech: AbortController | undefined;
+
+  const replyModeCommand = (args: string): string => {
+    const arg = args.trim().toLowerCase();
+    if (!arg) {
+      const { settings } = applyConfig(sessionCtx);
+      return `${t("status.replyMode")}: ${t(`mode.${settings.replyMode}`)}\n${t("mode.usage")}`;
+    }
+    const mode = REPLY_MODES.find((name, i) => name === arg || String(i + 1) === arg);
+    if (!mode) return t("mode.usage");
+    try {
+      saveReplyMode(mode);
+      applyConfig(sessionCtx);
+      return t("mode.saved", { mode: t(`mode.${mode}`) });
+    } catch {
+      return t("mode.failed");
+    }
+  };
 
   mediaTool = registerMediaTool(pi, {
     getBot: () => running?.bot,
@@ -168,11 +196,13 @@ export default function (pi: ExtensionAPI) {
           }
         : undefined,
       power: await getPowerStatus(),
+      replyMode: activeSettings.replyMode,
       replyType: activeSettings.replyType,
     });
   };
 
   const stopIfRunning = () => {
+    speech?.abort();
     mediaTool?.deactivate();
     running?.stop();
     running = undefined;
@@ -213,14 +243,19 @@ export default function (pi: ExtensionAPI) {
         getAllowedOpenid,
         reloadSettings: () => applyConfig(ctx, { dedupeError: true }),
         getDeliverAs,
+        replyModeCommand,
+        getReplyMode: () => activeSettings.replyMode,
         getFileMaxSize: () => activeSettings.fileMaxSize,
         getStatusLines,
         getLastMessage: () => runFeedback.getLastMessage(),
         repushCurrent: (openid, msgId) => runFeedback.repushCurrent(openid, msgId),
         onWarn: onWarn(ctx),
-        markQQTrigger: (openid, msgId) => runFeedback.markQQTrigger(openid, msgId),
+        markQQTrigger: (trigger) => runFeedback.markQQTrigger(trigger),
         waitForEnd: () => runFeedback.waitForEnd(),
-        onStop: () => runFeedback.cancelRecovery(),
+        onStop: () => {
+          speech?.abort();
+          runFeedback.clearPending();
+        },
       }),
       onStateChange: (state, detail) => {
         lastState = state;
@@ -234,12 +269,15 @@ export default function (pi: ExtensionAPI) {
   };
 
   pi.on("session_start", async (_event, ctx) => {
+    if (!qqEnabled()) return;
     const settings = activeSettings;
     const configError = pendingConfigError;
     pendingConfigError = undefined;
     notifyConfigError(ctx, configError, false);
 
-    const login = getLoginState();
+    const memoryLogin = getLoginState();
+    const login = memoryLogin ?? loadStoredLogin();
+    if (login && !memoryLogin) setLoginState(login);
     log.info("session", "started", {
       cwd: ctx.cwd,
       hasUI: ctx.hasUI,
@@ -250,6 +288,7 @@ export default function (pi: ExtensionAPI) {
       configError: configError ?? null,
     });
     if (login) {
+      if (!memoryLogin && ctx.hasUI) ctx.ui.notify(t("notify.autoLoggedIn"), "info");
       await startWithCredentials(ctx, login.credentials, login.allowedOpenid);
     } else if (ctx.hasUI) {
       ctx.ui.notify(t("notify.loginRequired"), "warning");
@@ -260,6 +299,32 @@ export default function (pi: ExtensionAPI) {
     log.info("session", "shutting down");
     stopIfRunning();
     await flushLogs();
+  });
+
+  pi.on("before_agent_start", () => runFeedback.cancelRecovery());
+  pi.on("agent_settled", () => runFeedback.clearPending());
+
+  pi.on("message_start", async ({ message }) => {
+    if (message.role !== "user" || !running) return;
+    const prompt = typeof message.content === "string" ? message.content :
+      message.content.filter((part) => part.type === "text").map((part) => part.text).join("\n");
+    await runFeedback.onUserMessage(prompt);
+  });
+
+  pi.on("context", ({ messages }) => {
+    if (!runFeedback.isQQRunActive()) return;
+    const question = messages.findLast((message) => message.role === "user");
+    if (!question) return;
+    const note = replyGuidance(!!runFeedback.voiceTarget) + "\n";
+    if (typeof question.content === "string") question.content = note + question.content;
+    else question.content.unshift({ type: "text", text: note });
+    return { messages };
+  });
+
+  pi.on("tool_call", (event) => {
+    if (runFeedback.isQQRunActive() && event.toolName === "qq_send_media" && event.input.kind === "voice") {
+      return { block: true, reason: t("mode.managed") };
+    }
   });
 
   pi.on("agent_start", () => {
@@ -275,7 +340,7 @@ export default function (pi: ExtensionAPI) {
     }
   });
 
-  pi.on("agent_end", () => {
+  pi.on("agent_end", async () => {
     log.info("agent", "run ended");
     if (isLogEnabled("debug")) {
       log.debug("agent", "run state", {
@@ -285,7 +350,7 @@ export default function (pi: ExtensionAPI) {
         hasLogin: Boolean(getLoginState()),
       });
     }
-    void runFeedback.onAgentEnd();
+    await runFeedback.onAgentEnd();
   });
 
   pi.on("tool_execution_start", (event) => {
@@ -405,6 +470,28 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
+    const target = runFeedback.voiceTarget;
+    if (target && !isError) {
+      if (msg.stopReason !== "stop" && msg.stopReason !== "length") return;
+      if (msg.content.some((part) => part.type === "toolCall")) return;
+      const bot = running.bot;
+      const reply = splitReply(text);
+      await runFeedback.onAssistantFinal(reply.written, false);
+      const controller = new AbortController();
+      speech = controller;
+      try {
+        await sendVoiceReply(reply, {
+          bot, target, budget, onWarn: onWarn(ctx),
+          signal: ctx.signal ? AbortSignal.any([ctx.signal, controller.signal]) : controller.signal,
+          isCurrent: () => running?.bot === bot && getAllowedOpenid() === target.openid &&
+            runFeedback.voiceTarget?.msgId === target.msgId,
+        });
+      } finally {
+        if (speech === controller) speech = undefined;
+      }
+      return;
+    }
+
     const streamTookOver = await runFeedback.onAssistantFinal(text, isError);
     if (isLogEnabled("debug")) {
       log.debug("pi", "stream takeover decision", { streamTookOver, isError, textLength: text.length });
@@ -431,6 +518,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("qq-login", {
     description: t("commands.descQqLogin"),
     handler: async (_args, ctx) => {
+      if (!qqEnabled()) return ctx.ui.notify(disabledHint, "info");
       stopIfRunning();
       setLoginState(undefined);
       let result: QrLoginResult | undefined;
@@ -451,6 +539,12 @@ export default function (pi: ExtensionAPI) {
       const credentials: Credentials = { appId: result.appId, appSecret: result.appSecret };
       setLoginState({ credentials, allowedOpenid: result.userOpenid });
       try {
+        saveStoredLogin({ credentials, allowedOpenid: result.userOpenid });
+      } catch (err) {
+        log.error("login", "saving credentials for auto-login failed", { err });
+        ctx.ui.notify(t("login.persistFailed"), "warning");
+      }
+      try {
         await startWithCredentials(ctx, credentials, result.userOpenid);
       } catch (err) {
         log.error("login", "starting bot after login failed", { err });
@@ -459,9 +553,17 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  pi.registerCommand("qq-mode", {
+    description: t("commands.descQqMode"),
+    handler: async (args, ctx) => {
+      ctx.ui.notify(replyModeCommand(args), "info");
+    },
+  });
+
   pi.registerCommand("qq-status", {
     description: t("commands.descQqStatus"),
     handler: async (_args, ctx) => {
+      if (!qqEnabled()) return ctx.ui.notify(disabledHint, "info");
       ctx.ui.notify((await getStatusLines(ctx)).join("\n"), "info");
     },
   });
@@ -469,8 +571,10 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("qq-logout", {
     description: t("commands.descQqLogout"),
     handler: async (_args, ctx) => {
+      if (!qqEnabled()) return ctx.ui.notify(disabledHint, "info");
       stopIfRunning();
       setLoginState(undefined);
+      deleteStoredLogin();
       ctx.ui.notify(t("notify.loggedOut"), "info");
     },
   });

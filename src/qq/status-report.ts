@@ -1,6 +1,7 @@
 import type { PowerStatus } from "../infra/power-status";
 import { formatTokenCount } from "../infra/display-format";
 import type { ReplyType } from "../infra/reply-type";
+import type { ReplyMode } from "../infra/settings";
 import { t, type TranslationKey } from "../infra/i18n";
 import type { BotState } from "./qq-bot";
 
@@ -12,6 +13,7 @@ export interface StatusReportInput {
   usage?: { tokens: number | null; contextWindow: number | null; percent?: number | null };
   power?: PowerStatus;
   replyType?: ReplyType;
+  replyMode?: ReplyMode;
 }
 
 const STATE_ICONS: Record<BotState, string> = {
@@ -98,7 +100,8 @@ export function formatStatusReport(input: StatusReportInput): string[] {
 
   const battery = batteryLine(input.power);
   if (battery) lines.push(battery);
-  if (input.replyType) lines.push(`💬 ${label("status.replyType", input.replyType)}`);
+  if (input.replyMode) lines.push(`💬 ${label("status.replyMode", t(`mode.${input.replyMode}`))}`);
+  if (input.replyType) lines.push(`📋 ${label("status.replyType", input.replyType)}`);
   lines.push(`⚙️ ${label("status.settings", "~/.pi/agent/pi-qq.json")}`);
   return lines;
 }

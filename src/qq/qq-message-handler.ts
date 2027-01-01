@@ -1,6 +1,8 @@
 import type { QQBot, QQBotInboundMessage } from "@tencent-connect/qqbot-nodejs";
 import { sendReply, sendStreamReply, type ReplyChannel } from "./reply-sender";
 import type { ReplyBudget } from "../quota/reply-quota";
+import type { ReplyMode } from "../infra/settings";
+import type { QQTrigger } from "../relay/run-stream-relay";
 import type { RepushResult } from "../relay/run-stream-relay";
 import { formatAttachmentFailures } from "../attachments/attachment-failure";
 import {
@@ -24,7 +26,8 @@ interface InboundDeps extends InboundCommandDeps {
   streamReply?: typeof sendStreamReply;
   repushCurrent: (openid: string, msgId: string) => RepushResult;
   onWarn: (msg: string) => void;
-  markQQTrigger: (openid: string, msgId: string) => void;
+  getReplyMode: () => ReplyMode;
+  markQQTrigger: (trigger: QQTrigger) => void;
 }
 
 export function createInboundHandler(deps: InboundDeps) {
@@ -96,6 +99,7 @@ export function createInboundHandler(deps: InboundDeps) {
       return;
     }
 
+    const mode = deps.getReplyMode();
     const attachments = msg.attachments ?? [];
     if (!contentText && attachments.length === 0) {
       log.warn("inbound", "unsupported message: no text and no attachments", { messageId: msg.messageId });
@@ -141,10 +145,11 @@ export function createInboundHandler(deps: InboundDeps) {
       return;
     }
 
-    deps.markQQTrigger(msg.senderId, msg.messageId);
     const pendingFiles = text ? pending.take() : [];
     const promptFiles: SavedFile[] = [...pendingFiles, ...files];
     const promptText = formatAttachmentPrompt(promptFiles, text, deps.ctx.cwd);
+    const voice = mode === "voice" || (mode === "auto" && voiceCount > 0);
+    deps.markQQTrigger({ openid: msg.senderId, msgId: msg.messageId, prompt: promptText, voice });
     deps.pi.sendUserMessage(promptText, { deliverAs: deps.getDeliverAs() });
     log.info("inbound", "sent to pi", {
       messageId: msg.messageId,

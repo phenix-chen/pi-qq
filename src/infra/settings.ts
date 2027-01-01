@@ -1,13 +1,18 @@
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { normalizeLogLevel, type LogLevel } from "./file-logger";
 import { DEFAULT_LANGUAGE, getLanguage, isLanguage, translate, type Language } from "./i18n";
 import { DEFAULT_REPLY_TYPE, isReplyType, type ReplyType } from "./reply-type";
 
+export const REPLY_MODES = ["auto", "text", "voice"] as const;
+export type ReplyMode = (typeof REPLY_MODES)[number];
+
 export interface PiQQSettings {
   deliverAs?: "steer" | "followUp";
   replyType?: ReplyType;
+  replyMode?: ReplyMode;
   fileMaxSize?: number;
   logLevel?: LogLevel;
   language?: Language;
@@ -62,6 +67,11 @@ export function parseConfig(raw: unknown): ReadConfigResult {
     if (isReplyType(raw.replyType)) config.replyType = raw.replyType;
     else errors.push(translate(language, "settings.replyType"));
   }
+  if (raw.replyMode !== undefined) {
+    const mode = REPLY_MODES.find((value) => value === raw.replyMode);
+    if (mode) config.replyMode = mode;
+    else errors.push(translate(language, "settings.replyMode"));
+  }
   if (raw.fileMaxSize !== undefined) {
     if (isPositiveSize(raw.fileMaxSize)) config.fileMaxSize = raw.fileMaxSize;
     else errors.push(translate(language, "settings.fileMaxSize"));
@@ -106,6 +116,22 @@ export function readConfig(): ReadConfigResult {
   }
 }
 
+// Keep unrecognised settings and never replace a broken config or a symlink.
+export function saveReplyMode(mode: ReplyMode): void {
+  const info = lstatSync(CONFIG_PATH, { throwIfNoEntry: false });
+  if (info && !info.isFile()) throw new Error("Expected a regular config file");
+  const raw: unknown = info ? JSON.parse(readFileSync(CONFIG_PATH, "utf8")) : {};
+  if (!isRecord(raw)) throw new Error("Expected a JSON object");
+  const tmp = `${CONFIG_PATH}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify({ ...raw, replyMode: mode }, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+    renameSync(tmp, CONFIG_PATH);
+  } catch (err) {
+    try { unlinkSync(tmp); } catch { /* Nothing written. */ }
+    throw err;
+  }
+}
+
 export type ResolvedSettings = Required<Omit<PiQQSettings, "debug">>;
 
 export function getSettings(config: PiQQSettings): ResolvedSettings {
@@ -113,6 +139,7 @@ export function getSettings(config: PiQQSettings): ResolvedSettings {
   return {
     deliverAs: config.deliverAs ?? "steer",
     replyType: config.replyType ?? DEFAULT_REPLY_TYPE,
+    replyMode: config.replyMode ?? "text",
     fileMaxSize: config.fileMaxSize ?? 50 * 1024 * 1024,
     logLevel,
     language: config.language ?? DEFAULT_LANGUAGE,

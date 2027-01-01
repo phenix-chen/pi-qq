@@ -46,8 +46,8 @@ export class ReplyBudget {
     return this.last;
   }
 
-  acquire(now = Date.now()): AcquireResult {
-    const last = this.last;
+  // A /mode or /status command can arrive while an earlier reply is being synthesized.
+  acquire(now = Date.now(), last = this.last): AcquireResult {
     if (!last) return { mode: "proactive" };
     const fresh = now - last.arrivedAt <= this.freshMs;
     if (fresh && this.limiter.checkLimit(last.msgId).allowed) {

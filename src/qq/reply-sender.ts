@@ -81,6 +81,8 @@ export function chunkText(text: string, limit = TEXT_CHUNK_LIMIT): string[] {
 export interface ReplyChannel {
   budget: ReplyBudget;
   boundOpenid: string;
+  anchor?: StreamTarget & { arrivedAt: number };
+  isCancelled?: () => boolean;
   onWarn?: (msg: string) => void;
 }
 
@@ -112,8 +114,10 @@ export async function sendStreamReply(
 
 export async function sendReply(bot: QQBot, text: string, ch: ReplyChannel): Promise<void> {
   for (const chunk of chunkText(text)) {
-    const { mode, openid, msgId } = ch.budget.acquire();
-    const targetId = mode === "proactive" ? ch.boundOpenid : (openid ?? ch.boundOpenid);
+    if (ch.isCancelled?.()) return;
+    const { mode, openid, msgId } = ch.budget.acquire(Date.now(), ch.anchor);
+    if (openid && openid !== ch.boundOpenid) return;
+    const targetId = ch.boundOpenid;
     const replyTarget =
       mode === "passive" && msgId ? { scope: "c2c" as const, targetId, msgId } : { scope: "c2c" as const, targetId };
     try {
@@ -133,6 +137,7 @@ export async function sendReply(bot: QQBot, text: string, ch: ReplyChannel): Pro
         length: chunk.length,
         err,
       });
+      if (ch.isCancelled?.()) return;
       if (mode === "passive") {
         try {
           log.warn("outbound", "passive send failed; retrying proactively", { targetId: ch.boundOpenid });

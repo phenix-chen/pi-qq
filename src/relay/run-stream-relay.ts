@@ -14,10 +14,19 @@ export interface RunFeedbackDeps {
   onWarn: (msg: string) => void;
 }
 
+export interface QQTrigger {
+  openid: string;
+  msgId: string;
+  prompt: string;
+  voice: boolean;
+}
+
 interface RunState {
   startedAt: number;
+  arrivedAt: number;
   openid: string;
-  msgId?: string;
+  msgId: string;
+  voice: boolean;
   thinkingSentLen: number;
   finalizedText: string;
   resultSentLen: number;
@@ -40,7 +49,7 @@ export type RepushResult =
   | { ok: false; reason: "no-run" | "empty" };
 
 const TYPING_INTERVAL_MS = 50_000;
-const PENDING_TTL_MS = 15_000;
+const PENDING_TTL_MS = 5 * 60_000;
 const RECOVERY_TTL_MS = 60_000;
 const AUTO_REBIND_TTL_MS = 5 * 60_000;
 
@@ -55,8 +64,8 @@ function toRepushTool(tool: TimelineTool): RepushTool {
 
 export class RunFeedback {
   private readonly deps: RunFeedbackDeps;
-  private pending: { openid: string; msgId: string; at: number } | null = null;
-  private recovery: { openid: string; msgId: string; at: number } | null = null;
+  private pending: Array<QQTrigger & { at: number }> = [];
+  private recovery: { openid: string; msgId: string; voice: boolean; at: number } | null = null;
   private run: RunState | null = null;
   private lastCompletedText: string | undefined;
   private autoRebinds = 0;
@@ -67,9 +76,30 @@ export class RunFeedback {
     this.deps = deps;
   }
 
-  markQQTrigger(openid: string, msgId: string): void {
-    this.pending = { openid, msgId, at: Date.now() };
+  markQQTrigger(trigger: QQTrigger): void {
+    this.pending.push({ ...trigger, at: Date.now() });
+  }
+
+  // Pi may deliver a queued steer/followUp in the same agent run. Switch only
+  // when that user message enters the conversation, never on network arrival.
+  async onUserMessage(prompt: string): Promise<void> {
+    const now = Date.now();
+    this.pending = this.pending.filter((entry) => now - entry.at <= PENDING_TTL_MS);
+    const index = this.pending.findIndex((entry) => entry.prompt === prompt);
+    const target = index < 0 ? undefined : this.pending.splice(index, 1)[0];
+    if (this.run) await this.onAgentEnd();
     this.recovery = null;
+    if (target) this.onAgentStart(target);
+  }
+
+  clearPending(): void {
+    this.pending = [];
+    this.recovery = null;
+  }
+
+  get voiceTarget(): { openid: string; msgId: string; arrivedAt: number } | undefined {
+    const run = this.run;
+    return run?.voice ? { openid: run.openid, msgId: run.msgId, arrivedAt: run.arrivedAt } : undefined;
   }
 
   cancelRecovery(): void {
@@ -148,26 +178,17 @@ export class RunFeedback {
     return { ok: true, thinkingLength, toolCount, textLength };
   }
 
-  onAgentStart(): void {
+  onAgentStart(pending?: QQTrigger & { at: number }): void {
     this.autoRebinds = 0;
     this.endPromise = new Promise((resolve) => {
       this.endResolve = resolve;
     });
     const now = Date.now();
-    const pending = this.pending;
-    this.pending = null;
-    const target =
-      pending && now - pending.at <= PENDING_TTL_MS
-        ? pending
-        : this.recovery && now - this.recovery.at <= RECOVERY_TTL_MS
-          ? this.recovery
-          : undefined;
+    const target = pending ?? (this.recovery && now - this.recovery.at <= RECOVERY_TTL_MS ? this.recovery : undefined);
     if (!target) {
       log.debug("run", "run started", {
         phase: "no qq target",
-        pendingAgeMs: pending ? now - pending.at : null,
         recoveryAgeMs: this.recovery ? now - this.recovery.at : null,
-        pendingTtlMs: PENDING_TTL_MS,
         recoveryTtlMs: RECOVERY_TTL_MS,
       });
       return;
@@ -189,8 +210,10 @@ export class RunFeedback {
     });
     const run: RunState = {
       startedAt,
+      arrivedAt: target.at,
       openid: target.openid,
       msgId: target.msgId,
+      voice: target.voice,
       thinkingSentLen: 0,
       finalizedText: "",
       resultSentLen: 0,
@@ -229,6 +252,7 @@ export class RunFeedback {
       log.debug("run", "tool start", { phase: "ignored: no active run", toolName, toolCallId: id });
       return;
     }
+    if (run.voice) return;
     const tool = run.timeline.addTool(toolName, args, id);
     if (!tool) return;
     this.advanceTools(run);
@@ -241,6 +265,7 @@ export class RunFeedback {
       log.debug("run", "tool end", { phase: "ignored: no active run", toolName, toolCallId: id });
       return;
     }
+    if (run.voice) return;
     const tool = run.timeline.completeTool(id, isError, result);
     if (!tool) {
       log.debug("run", "tool end", { phase: "ignored: unknown tool", toolName, toolCallId: id });
@@ -251,7 +276,7 @@ export class RunFeedback {
 
   onAssistantDelta(snapshotText: string, snapshotThinking: string): void {
     const run = this.run;
-    if (!run) return;
+    if (!run || run.voice) return;
 
     const policy = this.policy();
     const full = [run.finalizedText, snapshotText].filter((part) => part.trim()).join("\n\n");
@@ -288,6 +313,10 @@ export class RunFeedback {
 
     const policy = this.policy();
     run.timeline.finishAssistant(text, isError);
+    if (run.voice && !isError) {
+      this.recovery = null;
+      return true;
+    }
     run.finalizedText = [run.finalizedText, text].filter((part) => part.trim()).join("\n\n");
     const delta = run.finalizedText.slice(run.resultSentLen);
     run.resultSentLen = run.finalizedText.length;
@@ -297,7 +326,7 @@ export class RunFeedback {
 
     run.thinkingSentLen = 0;
     if (isError) {
-      this.recovery = { openid: run.openid, msgId: run.msgId ?? "", at: Date.now() };
+      this.recovery = { openid: run.openid, msgId: run.msgId, voice: run.voice, at: Date.now() };
     }
 
     const hadPendingTools = this.hasPendingTools(run);
@@ -376,8 +405,7 @@ export class RunFeedback {
     this.clearTimers();
     this.run?.writer.dispose();
     this.run = null;
-    this.pending = null;
-    this.recovery = null;
+    this.clearPending();
     this.lastCompletedText = undefined;
     this.finishEnd();
   }
